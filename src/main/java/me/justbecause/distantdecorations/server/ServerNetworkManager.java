@@ -65,6 +65,7 @@ public final class ServerNetworkManager {
     }
 
     private final Map<UUID, PlayerSubscription> subscriptions = new ConcurrentHashMap<>();
+    private final Map<ResourceKey<Level>, Map<Long, Integer>> activeRegionRefCounts = new ConcurrentHashMap<>();
 
     private ServerNetworkManager() {}
 
@@ -72,12 +73,66 @@ public final class ServerNetworkManager {
         return INSTANCE;
     }
 
+    private void incrementActiveRegion(@org.jetbrains.annotations.Nullable ResourceKey<Level> dimension, long regionKey) {
+        if (dimension == null) {
+            return;
+        }
+        activeRegionRefCounts.compute(dimension, (dim, counts) -> {
+            Map<Long, Integer> map = counts != null ? counts : new ConcurrentHashMap<>();
+            map.merge(regionKey, 1, Integer::sum);
+            return map;
+        });
+    }
+
+    private void addAllActiveRegions(@org.jetbrains.annotations.Nullable ResourceKey<Level> dimension, Collection<Long> regionKeys) {
+        if (dimension == null || regionKeys.isEmpty()) {
+            return;
+        }
+        activeRegionRefCounts.compute(dimension, (dim, counts) -> {
+            Map<Long, Integer> map = counts != null ? counts : new ConcurrentHashMap<>();
+            for (long key : regionKeys) {
+                map.merge(key, 1, Integer::sum);
+            }
+            return map;
+        });
+    }
+
+    private void decrementActiveRegion(@org.jetbrains.annotations.Nullable ResourceKey<Level> dimension, long regionKey) {
+        if (dimension == null) {
+            return;
+        }
+        activeRegionRefCounts.computeIfPresent(dimension, (dim, counts) -> {
+            counts.computeIfPresent(regionKey, (k, v) -> v > 1 ? v - 1 : null);
+            return counts.isEmpty() ? null : counts;
+        });
+    }
+
+    private void removeAllActiveRegions(@org.jetbrains.annotations.Nullable ResourceKey<Level> dimension, Collection<Long> regionKeys) {
+        if (dimension == null || regionKeys.isEmpty()) {
+            return;
+        }
+        activeRegionRefCounts.computeIfPresent(dimension, (dim, counts) -> {
+            for (long key : regionKeys) {
+                counts.computeIfPresent(key, (k, v) -> v > 1 ? v - 1 : null);
+            }
+            return counts.isEmpty() ? null : counts;
+        });
+    }
+
+    private Set<Long> getActiveRegionsView(ResourceKey<Level> dimension) {
+        Map<Long, Integer> counts = activeRegionRefCounts.get(dimension);
+        return counts != null ? Collections.unmodifiableSet(counts.keySet()) : Collections.emptySet();
+    }
+
     public void onPlayerJoin(ServerPlayer player) {
         subscriptions.put(player.getUUID(), new PlayerSubscription(player));
     }
 
     public void onPlayerLeave(ServerPlayer player) {
-        subscriptions.remove(player.getUUID());
+        PlayerSubscription removed = subscriptions.remove(player.getUUID());
+        if (removed != null && removed.helloAccepted) {
+            removeAllActiveRegions(removed.dimension, removed.desiredRegions);
+        }
     }
 
     public void handleClientHello(ServerPlayer player, C2SClientHello hello) {
@@ -90,11 +145,12 @@ public final class ServerNetworkManager {
         }
 
         PlayerSubscription sub = subscriptions.computeIfAbsent(player.getUUID(), k -> new PlayerSubscription(player));
+        boolean wasAccepted = sub.helloAccepted;
         sub.helloAccepted = true;
         sub.supportedTypes = hello.supportedTypes() != null ? new HashSet<>(hello.supportedTypes()) : Collections.emptySet();
         int requested = hello.requestedRadiusChunks();
         sub.radiusChunks = Math.max(MIN_RADIUS_CHUNKS, Math.min(requested, ABSOLUTE_MAX_RADIUS_CHUNKS));
-        resetSubscriptionState(sub, player.level().dimension());
+        resetSubscriptionState(sub, player.level().dimension(), wasAccepted);
         updateSubscriptions(player, player.getBlockX() >> 4, player.getBlockZ() >> 4, sub.radiusChunks);
     }
 
@@ -120,7 +176,7 @@ public final class ServerNetworkManager {
 
         ResourceKey<Level> currentDimension = player.level().dimension();
         if (!currentDimension.equals(sub.dimension)) {
-            resetSubscriptionState(sub, currentDimension);
+            resetSubscriptionState(sub, currentDimension, true);
         }
 
         sub.centerChunkX = centerChunkX;
@@ -139,11 +195,13 @@ public final class ServerNetworkManager {
         }
 
         // 1. Unload out-of-range regions
+        List<Long> removedRegions = new ArrayList<>();
         Iterator<Long> desiredIter = sub.desiredRegions.iterator();
         while (desiredIter.hasNext()) {
             long key = desiredIter.next();
             if (!newDesired.contains(key)) {
                 desiredIter.remove();
+                removedRegions.add(key);
                 sub.syncedRegions.remove(key);
                 sub.streamingRegions.remove(key);
                 sub.bufferedDeltas.remove(key);
@@ -161,15 +219,16 @@ public final class ServerNetworkManager {
                 }
             }
         }
+        removeAllActiveRegions(sub.dimension, removedRegions);
 
         // 2. Identify newly desired regions
         List<Long> newlyAdded = new ArrayList<>();
         for (long key : newDesired) {
-            if (!sub.desiredRegions.contains(key)) {
+            if (sub.desiredRegions.add(key)) {
                 newlyAdded.add(key);
-                sub.desiredRegions.add(key);
             }
         }
+        addAllActiveRegions(sub.dimension, newlyAdded);
 
         // 3. Sort newly added regions nearest-first
         newlyAdded.sort(Comparator.comparingDouble(key -> {
@@ -184,7 +243,10 @@ public final class ServerNetworkManager {
         sub.pendingRegionJobs.addAll(newlyAdded);
     }
 
-    private static void resetSubscriptionState(PlayerSubscription sub, ResourceKey<Level> dimension) {
+    private void resetSubscriptionState(PlayerSubscription sub, ResourceKey<Level> dimension, boolean wasAccepted) {
+        if (wasAccepted) {
+            removeAllActiveRegions(sub.dimension, sub.desiredRegions);
+        }
         sub.dimension = dimension;
         sub.desiredRegions.clear();
         sub.streamingRegions.clear();
@@ -215,25 +277,25 @@ public final class ServerNetworkManager {
     }
 
     private void tickInternal(ResourceKey<Level> dimension, ServerDecorationWorldIndex index, @org.jetbrains.annotations.Nullable ServerLevel level) {
-        Set<Long> allActiveRegionsInLevel = new HashSet<>();
-        for (PlayerSubscription sub : subscriptions.values()) {
-            boolean matchesLevel = (level != null && sub.player != null && sub.player.level() == level)
-                || (sub.player == null && dimension.equals(sub.dimension));
-            if (sub.helloAccepted && matchesLevel) {
-                if (level != null && sub.player != null && !dimension.equals(sub.dimension)) {
-                    updateSubscriptions(
-                        sub.player,
-                        sub.player.getBlockX() >> 4,
-                        sub.player.getBlockZ() >> 4,
-                        sub.radiusChunks
-                    );
+        if (level != null) {
+            for (PlayerSubscription sub : subscriptions.values()) {
+                if (sub.helloAccepted && sub.player != null) {
+                    boolean enteredThisLevel = sub.player.level() == level && !dimension.equals(sub.dimension);
+                    boolean leftThisLevel = dimension.equals(sub.dimension) && sub.player.level() != level;
+                    if (enteredThisLevel || leftThisLevel) {
+                        updateSubscriptions(
+                            sub.player,
+                            sub.player.getBlockX() >> 4,
+                            sub.player.getBlockZ() >> 4,
+                            sub.radiusChunks
+                        );
+                    }
                 }
-                allActiveRegionsInLevel.addAll(sub.desiredRegions);
             }
         }
 
         // Run index tick for dirty region flushing and eviction
-        index.tick(allActiveRegionsInLevel);
+        index.tick(getActiveRegionsView(dimension));
 
         // Process progressive snapshot materialization and byte-budgeted streaming
         for (PlayerSubscription sub : subscriptions.values()) {
@@ -480,10 +542,26 @@ public final class ServerNetworkManager {
     public void enqueuePendingJobForTesting(UUID playerId, long regionKey) {
         PlayerSubscription sub = subscriptions.get(playerId);
         if (sub != null) {
-            sub.desiredRegions.add(regionKey);
+            if (sub.desiredRegions.add(regionKey) && sub.helloAccepted) {
+                incrementActiveRegion(sub.dimension, regionKey);
+            }
             synchronized (sub.pendingRegionJobs) {
                 sub.pendingRegionJobs.add(regionKey);
             }
+        }
+    }
+
+    public void removeTestSubscription(UUID playerId) {
+        PlayerSubscription removed = subscriptions.remove(playerId);
+        if (removed != null && removed.helloAccepted) {
+            removeAllActiveRegions(removed.dimension, removed.desiredRegions);
+        }
+    }
+
+    public void unsubscribeRegionForTesting(UUID playerId, long regionKey) {
+        PlayerSubscription sub = subscriptions.get(playerId);
+        if (sub != null && sub.desiredRegions.remove(regionKey) && sub.helloAccepted) {
+            decrementActiveRegion(sub.dimension, regionKey);
         }
     }
 
@@ -512,6 +590,7 @@ public final class ServerNetworkManager {
 
     public void clearForTesting() {
         subscriptions.clear();
+        activeRegionRefCounts.clear();
     }
 }
 
