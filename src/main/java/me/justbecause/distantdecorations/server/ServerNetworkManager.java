@@ -124,8 +124,16 @@ public final class ServerNetworkManager {
         return counts != null ? Collections.unmodifiableSet(counts.keySet()) : Collections.emptySet();
     }
 
+    /** Releases the region references of any subscription this one replaces. */
+    private void putSubscription(UUID playerId, PlayerSubscription sub) {
+        PlayerSubscription previous = subscriptions.put(playerId, sub);
+        if (previous != null && previous.helloAccepted) {
+            removeAllActiveRegions(previous.dimension, previous.desiredRegions);
+        }
+    }
+
     public void onPlayerJoin(ServerPlayer player) {
-        subscriptions.put(player.getUUID(), new PlayerSubscription(player));
+        putSubscription(player.getUUID(), new PlayerSubscription(player));
     }
 
     public void onPlayerLeave(ServerPlayer player) {
@@ -196,30 +204,34 @@ public final class ServerNetworkManager {
 
         // 1. Unload out-of-range regions
         List<Long> removedRegions = new ArrayList<>();
-        Iterator<Long> desiredIter = sub.desiredRegions.iterator();
-        while (desiredIter.hasNext()) {
-            long key = desiredIter.next();
-            if (!newDesired.contains(key)) {
-                desiredIter.remove();
-                removedRegions.add(key);
-                sub.syncedRegions.remove(key);
-                sub.streamingRegions.remove(key);
-                sub.bufferedDeltas.remove(key);
-                sub.failedJobRetries.remove(key);
-                sub.retryAfterTimestamp.remove(key);
-                synchronized (sub.pendingRegionJobs) {
-                    sub.pendingRegionJobs.remove(key);
-                }
-                sub.pendingPackets.removeIf(pkt -> ServerDecorationWorldIndex.packRegionKey(pkt.regionX(), pkt.regionZ()) == key);
+        try {
+            Iterator<Long> desiredIter = sub.desiredRegions.iterator();
+            while (desiredIter.hasNext()) {
+                long key = desiredIter.next();
+                if (!newDesired.contains(key)) {
+                    desiredIter.remove();
+                    removedRegions.add(key);
+                    sub.syncedRegions.remove(key);
+                    sub.streamingRegions.remove(key);
+                    sub.bufferedDeltas.remove(key);
+                    sub.failedJobRetries.remove(key);
+                    sub.retryAfterTimestamp.remove(key);
+                    synchronized (sub.pendingRegionJobs) {
+                        sub.pendingRegionJobs.remove(key);
+                    }
+                    sub.pendingPackets.removeIf(pkt -> ServerDecorationWorldIndex.packRegionKey(pkt.regionX(), pkt.regionZ()) == key);
 
-                int rx = (int) (key >> 32);
-                int rz = (int) key;
-                if (ServerPlayNetworking.canSend(player, S2CRegionUnload.TYPE)) {
-                    ServerPlayNetworking.send(player, new S2CRegionUnload(rx, rz));
+                    int rx = (int) (key >> 32);
+                    int rz = (int) key;
+                    if (ServerPlayNetworking.canSend(player, S2CRegionUnload.TYPE)) {
+                        ServerPlayNetworking.send(player, new S2CRegionUnload(rx, rz));
+                    }
                 }
             }
+        } finally {
+            // Keys already left desiredRegions, so release their references even if a send throws.
+            removeAllActiveRegions(sub.dimension, removedRegions);
         }
-        removeAllActiveRegions(sub.dimension, removedRegions);
 
         // 2. Identify newly desired regions
         List<Long> newlyAdded = new ArrayList<>();
@@ -517,14 +529,14 @@ public final class ServerNetworkManager {
     public void registerSubscriptionForTesting(ServerPlayer player, boolean helloAccepted) {
         PlayerSubscription sub = new PlayerSubscription(player);
         sub.helloAccepted = helloAccepted;
-        subscriptions.put(player.getUUID(), sub);
+        putSubscription(player.getUUID(), sub);
     }
 
     public void registerTestSubscription(UUID playerId, ResourceKey<Level> dim, boolean helloAccepted) {
         PlayerSubscription sub = new PlayerSubscription(null);
         sub.dimension = dim;
         sub.helloAccepted = helloAccepted;
-        subscriptions.put(playerId, sub);
+        putSubscription(playerId, sub);
     }
 
     public int getPendingPacketsCountForTesting(UUID playerId) {
