@@ -372,6 +372,50 @@ public class ServerStorageAndNetworkTest {
     }
 
     @Test
+    public void testReplacedSubscriptionReleasesItsRegionReferences() throws Exception {
+        ServerDecorationManager manager = ServerDecorationManager.getInstance();
+        ServerNetworkManager netManager = ServerNetworkManager.getInstance();
+        manager.clearForTesting();
+        netManager.clearForTesting();
+
+        Path tempDir = Files.createTempDirectory("dd_test_replaced_subscription");
+        try {
+            ResourceKey<Level> dim = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("test", "replaced_dim"));
+            ServerDecorationWorldIndex index = new ServerDecorationWorldIndex(null, tempDir);
+            manager.registerIndexForTesting(dim, index);
+
+            long key = ServerDecorationWorldIndex.packRegionKey(6, 6);
+            ServerDecorationRegion region = index.getOrCreateRegion(6, 6);
+            Field lastAccessField = ServerDecorationRegion.class.getDeclaredField("lastAccessTime");
+            lastAccessField.setAccessible(true);
+
+            UUID player = UUID.randomUUID();
+            netManager.registerTestSubscription(player, dim, true);
+            netManager.enqueuePendingJobForTesting(player, key);
+
+            // Drain snapshot materialization so it does not refresh lastAccessTime afterward
+            netManager.tick(dim);
+
+            // Same player id subscribes again without a leave in between
+            netManager.registerTestSubscription(player, dim, true);
+
+            lastAccessField.set(region, System.currentTimeMillis() - (ServerDecorationWorldIndex.RESIDENCY_TIMEOUT_MS + 10_000L));
+            for (int t = 0; t < ServerDecorationWorldIndex.MAINTENANCE_INTERVAL_TICKS; t++) {
+                netManager.tick(dim);
+            }
+            assertNull(index.getRegion(6, 6), "A replaced subscription must not keep its regions pinned");
+        } finally {
+            manager.clearForTesting();
+            netManager.clearForTesting();
+            try (var paths = Files.walk(tempDir)) {
+                paths.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
     public void testUnacceptedSubscriptionDoesNotPinRegionFromEviction() throws Exception {
         ServerDecorationManager manager = ServerDecorationManager.getInstance();
         ServerNetworkManager netManager = ServerNetworkManager.getInstance();
