@@ -6,6 +6,7 @@ import me.justbecause.distantdecorations.api.DecorationRecord;
 import me.justbecause.distantdecorations.api.DecorationRegistry;
 import me.justbecause.distantdecorations.api.DecorationType;
 import me.justbecause.distantdecorations.server.ServerDecorationManager;
+import me.justbecause.distantdecorations.server.ServerNetworkManager;
 import me.justbecause.distantdecorations.server.storage.ServerDecorationRegion;
 import me.justbecause.distantdecorations.server.storage.ServerDecorationWorldIndex;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
@@ -13,10 +14,15 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.PlayerList;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.phys.AABB;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.UUID;
 
 public class DistantDecorationsIntegrationGameTest {
 
@@ -173,5 +179,39 @@ public class DistantDecorationsIntegrationGameTest {
         // Verify world index initialization for server level
         helper.assertTrue(level.dimension() != null, "ServerLevel dimension is null");
         helper.succeed();
+    }
+
+    @GameTest
+    public void testSubscriptionKeepsStreamingAfterRespawn(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        ServerNetworkManager network = ServerNetworkManager.getInstance();
+        PlayerList players = level.getServer().getPlayerList();
+        ServerPlayer player = helper.makeMockServerPlayerInLevel();
+        UUID playerId = player.getUUID();
+        ServerPlayer current = player;
+        try {
+            network.registerSubscriptionForTesting(player, true);
+
+            // PlayerList.respawn replaces the ServerPlayer object, as it does after a death.
+            current = players.respawn(player, false, Entity.RemovalReason.KILLED);
+            helper.assertTrue(current != player, "Respawn did not replace the player object");
+            helper.assertTrue(current.level() == level, "Mock player respawned outside the test level");
+
+            BlockPos origin = helper.absolutePos(BlockPos.ZERO);
+            long regionKey = ServerDecorationWorldIndex.packRegionKey(
+                ServerDecorationWorldIndex.chunkToRegionCoord(origin.getX() >> 4),
+                ServerDecorationWorldIndex.chunkToRegionCoord(origin.getZ() >> 4)
+            );
+            network.enqueuePendingJobForTesting(playerId, regionKey);
+
+            // One network tick materializes and streams the queued region snapshot.
+            network.tick(level);
+            helper.assertTrue(network.isRegionSyncedForTesting(playerId, regionKey),
+                "Region snapshot was not streamed to the respawned player");
+            helper.succeed();
+        } finally {
+            network.removeTestSubscription(playerId);
+            players.remove(current);
+        }
     }
 }

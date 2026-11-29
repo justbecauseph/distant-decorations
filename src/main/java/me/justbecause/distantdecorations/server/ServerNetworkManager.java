@@ -38,7 +38,8 @@ public final class ServerNetworkManager {
     public static final long FAILED_JOB_RETRY_BACKOFF_MS = 3000L;
 
     private static final class PlayerSubscription {
-        final ServerPlayer player;
+        // Rebound on respawn: the server replaces the ServerPlayer object.
+        ServerPlayer player;
         int centerChunkX;
         int centerChunkZ;
         int radiusChunks = 64;
@@ -143,6 +144,17 @@ public final class ServerNetworkManager {
         }
     }
 
+    /**
+     * Points the subscription at the player's new ServerPlayer object after a respawn.
+     * Subscription state is kept: the client keeps its synced regions across a respawn.
+     */
+    public void onPlayerRespawn(ServerPlayer newPlayer) {
+        PlayerSubscription sub = subscriptions.get(newPlayer.getUUID());
+        if (sub != null) {
+            sub.player = newPlayer;
+        }
+    }
+
     public void handleClientHello(ServerPlayer player, C2SClientHello hello) {
         if (hello.protocolVersion() != PROTOCOL_VERSION) {
             me.justbecause.distantdecorations.DistantDecorations.LOGGER.warn(
@@ -153,6 +165,7 @@ public final class ServerNetworkManager {
         }
 
         PlayerSubscription sub = subscriptions.computeIfAbsent(player.getUUID(), k -> new PlayerSubscription(player));
+        sub.player = player;
         boolean wasAccepted = sub.helloAccepted;
         sub.helloAccepted = true;
         sub.supportedTypes = hello.supportedTypes() != null ? new HashSet<>(hello.supportedTypes()) : Collections.emptySet();
@@ -167,6 +180,7 @@ public final class ServerNetworkManager {
         if (sub == null || !sub.helloAccepted) {
             return;
         }
+        sub.player = player;
 
         int requested = update.requestedRadiusChunks();
         sub.radiusChunks = Math.max(MIN_RADIUS_CHUNKS, Math.min(requested, ABSOLUTE_MAX_RADIUS_CHUNKS));

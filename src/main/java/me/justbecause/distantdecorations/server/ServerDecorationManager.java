@@ -5,6 +5,7 @@ import me.justbecause.distantdecorations.api.DecorationRecord;
 import me.justbecause.distantdecorations.network.c2s.C2SClientHello;
 import me.justbecause.distantdecorations.network.c2s.C2SSubscriptionUpdate;
 import me.justbecause.distantdecorations.server.storage.ServerDecorationWorldIndex;
+import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLevelEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
@@ -50,6 +51,10 @@ public final class ServerDecorationManager {
 
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             ServerNetworkManager.getInstance().onPlayerLeave(handler.getPlayer());
+        });
+
+        ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) -> {
+            ServerNetworkManager.getInstance().onPlayerRespawn(newPlayer);
         });
 
         ServerLevelEvents.LOAD.register((server, level) -> {
