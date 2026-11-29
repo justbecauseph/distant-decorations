@@ -23,6 +23,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -294,6 +295,122 @@ public class ServerStorageAndNetworkTest {
             assertEquals(4, netManager.getFailedAttemptsForTesting(playerId, blockedKeyA), "Attempt 4 should record failure");
             assertFalse(netManager.isRegionPendingForTesting(playerId, blockedKeyA), "Abandoned job must not be re-enqueued after exceeding max retries");
         } finally {
+            try (var paths = Files.walk(tempDir)) {
+                paths.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testActiveRegionRefCountingProtectsSharedRegionUntilLastSubscriberLeaves() throws Exception {
+        ServerDecorationManager manager = ServerDecorationManager.getInstance();
+        ServerNetworkManager netManager = ServerNetworkManager.getInstance();
+        manager.clearForTesting();
+        netManager.clearForTesting();
+
+        Path tempDir = Files.createTempDirectory("dd_test_refcount_eviction");
+        try {
+            ResourceKey<Level> dim = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("test", "refcount_dim"));
+            ServerDecorationWorldIndex index = new ServerDecorationWorldIndex(null, tempDir);
+            manager.registerIndexForTesting(dim, index);
+
+            long key = ServerDecorationWorldIndex.packRegionKey(4, 4);
+            ServerDecorationRegion region = index.getOrCreateRegion(4, 4);
+            Identifier type = Identifier.fromNamespaceAndPath("test", "painting");
+            BlockPos pos = new BlockPos(4 * 512 + 10, 64, 4 * 512 + 10);
+            region.addOrUpdate(new DecorationRecord(
+                new DecorationId(type, dim, pos),
+                new AABB(pos.getX(), 64.0, pos.getZ(), pos.getX() + 1, 65.0, pos.getZ() + 0.1),
+                1L,
+                new byte[]{1, 2, 3}
+            ));
+            assertTrue(index.saveRegionToFile(region));
+
+            Field lastAccessField = ServerDecorationRegion.class.getDeclaredField("lastAccessTime");
+            lastAccessField.setAccessible(true);
+            lastAccessField.set(region, System.currentTimeMillis() - (ServerDecorationWorldIndex.RESIDENCY_TIMEOUT_MS + 10_000L));
+
+            UUID player1 = UUID.randomUUID();
+            UUID player2 = UUID.randomUUID();
+            netManager.registerTestSubscription(player1, dim, true);
+            netManager.registerTestSubscription(player2, dim, true);
+            netManager.enqueuePendingJobForTesting(player1, key);
+            netManager.enqueuePendingJobForTesting(player1, key);
+            netManager.enqueuePendingJobForTesting(player2, key);
+
+            // Drain initial snapshot materialization so getAllRecords() does not refresh lastAccessTime afterward
+            netManager.tick(dim);
+            lastAccessField.set(region, System.currentTimeMillis() - (ServerDecorationWorldIndex.RESIDENCY_TIMEOUT_MS + 10_000L));
+
+            for (int t = 0; t < ServerDecorationWorldIndex.MAINTENANCE_INTERVAL_TICKS; t++) {
+                netManager.tick(dim);
+            }
+            assertNotNull(index.getRegion(4, 4), "Region must stay resident while two subscribers hold references");
+
+            netManager.removeTestSubscription(player1);
+            for (int t = 0; t < ServerDecorationWorldIndex.MAINTENANCE_INTERVAL_TICKS; t++) {
+                netManager.tick(dim);
+            }
+            assertNotNull(index.getRegion(4, 4), "Region must stay resident while second subscriber still holds a reference");
+
+            netManager.unsubscribeRegionForTesting(player2, key);
+            for (int t = 0; t < ServerDecorationWorldIndex.MAINTENANCE_INTERVAL_TICKS; t++) {
+                netManager.tick(dim);
+            }
+            assertNull(index.getRegion(4, 4), "Region must be evicted once the last subscriber releases it");
+        } finally {
+            manager.clearForTesting();
+            netManager.clearForTesting();
+            try (var paths = Files.walk(tempDir)) {
+                paths.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testUnacceptedSubscriptionDoesNotPinRegionFromEviction() throws Exception {
+        ServerDecorationManager manager = ServerDecorationManager.getInstance();
+        ServerNetworkManager netManager = ServerNetworkManager.getInstance();
+        manager.clearForTesting();
+        netManager.clearForTesting();
+
+        Path tempDir = Files.createTempDirectory("dd_test_unaccepted_eviction");
+        try {
+            ResourceKey<Level> dim = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("test", "unaccepted_dim"));
+            ServerDecorationWorldIndex index = new ServerDecorationWorldIndex(null, tempDir);
+            manager.registerIndexForTesting(dim, index);
+
+            long key = ServerDecorationWorldIndex.packRegionKey(5, 5);
+            ServerDecorationRegion region = index.getOrCreateRegion(5, 5);
+            Identifier type = Identifier.fromNamespaceAndPath("test", "painting");
+            BlockPos pos = new BlockPos(5 * 512 + 10, 64, 5 * 512 + 10);
+            region.addOrUpdate(new DecorationRecord(
+                new DecorationId(type, dim, pos),
+                new AABB(pos.getX(), 64.0, pos.getZ(), pos.getX() + 1, 65.0, pos.getZ() + 0.1),
+                1L,
+                new byte[]{1, 2, 3}
+            ));
+            assertTrue(index.saveRegionToFile(region));
+
+            Field lastAccessField = ServerDecorationRegion.class.getDeclaredField("lastAccessTime");
+            lastAccessField.setAccessible(true);
+            lastAccessField.set(region, System.currentTimeMillis() - (ServerDecorationWorldIndex.RESIDENCY_TIMEOUT_MS + 10_000L));
+
+            UUID player = UUID.randomUUID();
+            netManager.registerTestSubscription(player, dim, false);
+            netManager.enqueuePendingJobForTesting(player, key);
+
+            for (int t = 0; t < ServerDecorationWorldIndex.MAINTENANCE_INTERVAL_TICKS; t++) {
+                netManager.tick(dim);
+            }
+            assertNull(index.getRegion(5, 5), "Unaccepted subscription must not pin region from eviction");
+        } finally {
+            manager.clearForTesting();
+            netManager.clearForTesting();
             try (var paths = Files.walk(tempDir)) {
                 paths.sorted(Comparator.reverseOrder()).forEach(p -> {
                     try { Files.deleteIfExists(p); } catch (Exception ignored) {}
