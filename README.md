@@ -183,7 +183,7 @@ cd distant-decorations
 ./gradlew build
 ```
 
-To run the server GameTests with the optional 26.3 Chunky integration loaded:
+To run the server GameTests with Chunky 1.5.3 and exercise its asynchronous chunk completion callback for an existing block entity and a newly generated chunk:
 
 ```bash
 ./gradlew runGameTest -PenableChunkyGameTest=true

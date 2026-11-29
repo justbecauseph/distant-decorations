@@ -75,6 +75,7 @@ dependencies {
 
     // Optional integrations
     compileOnly "maven.modrinth:chunky:${project.chunky_version}"
+    gametestCompileOnly "maven.modrinth:chunky:${project.chunky_version}"
 
     if (project.hasProperty("enableChunkyGameTest") && project.property("enableChunkyGameTest").toString().toBoolean()) {
         gametestRuntimeOnly "maven.modrinth:chunky:${project.chunky_version}"
@@ -90,6 +91,23 @@ dependencies {
     testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
     testImplementation sourceSets.client.output
+}
+
+tasks.named("processGametestResources") {
+    def chunkyGameTestEnabled = project.hasProperty("enableChunkyGameTest")
+        && project.property("enableChunkyGameTest").toString().toBoolean()
+    inputs.property("chunkyGameTestEnabled", chunkyGameTestEnabled)
+
+    filesMatching("fabric.mod.json") {
+        filter { String line ->
+            chunkyGameTestEnabled
+                ? line.replace(
+                    '"me.justbecause.distantdecorations.gametest.DistantDecorationsIntegrationGameTest"',
+                    '"me.justbecause.distantdecorations.gametest.DistantDecorationsIntegrationGameTest", "me.justbecause.distantdecorations.gametest.ChunkyIntegrationGameTest"'
+                )
+                : line
+        }
+    }
 }
 
 tasks.matching { it.name == "runIntegrationClient" }.configureEach {
