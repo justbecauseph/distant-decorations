@@ -3,12 +3,16 @@ package me.justbecause.distantdecorations.client.render;
 import me.justbecause.distantdecorations.api.DecorationId;
 import me.justbecause.distantdecorations.api.DecorationProvider;
 import me.justbecause.distantdecorations.api.DecorationRegistry;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,21 +39,15 @@ public final class LiveHandoffTracker {
         chunkLoadTimes.clear();
     }
 
+    /** Vanilla's default {@code BlockEntityRenderer#getViewDistance()}, used when a block entity has no renderer to ask. */
     public static final double DEFAULT_LIVE_BE_RENDER_DISTANCE = 64.0;
 
     /**
      * Determines whether the distant decoration at the given anchor should be suppressed in favor of the live block entity.
      * Implements the 3-state machine: DISTANT -> WAITING_FOR_LIVE -> LIVE.
      */
-    public boolean isSuppressed(DecorationId id, ClientLevel level, net.minecraft.world.phys.Vec3 cameraPos) {
+    public boolean isSuppressed(DecorationId id, ClientLevel level, Vec3 cameraPos) {
         BlockPos pos = id.anchor();
-
-        // If beyond live block entity render distance, Minecraft / Sodium will NOT render the live BE!
-        double maxLiveDist = DEFAULT_LIVE_BE_RENDER_DISTANCE * net.minecraft.client.Minecraft.getInstance().options.entityDistanceScaling().get();
-        double distSq = pos.distToCenterSqr(cameraPos.x, cameraPos.y, cameraPos.z);
-        if (distSq > maxLiveDist * maxLiveDist) {
-            return false;
-        }
 
         int chunkX = pos.getX() >> 4;
         int chunkZ = pos.getZ() >> 4;
@@ -68,8 +66,9 @@ public final class LiveHandoffTracker {
         if (be != null) {
             DecorationProvider<?> provider = DecorationRegistry.findProvider(be);
             if (provider == null || provider.type().id().equals(id.type())) {
-                // Real matching BE exists in loaded chunk and is within live render distance -> LIVE -> suppress distant renderer
-                return true;
+                // Real matching BE exists in loaded chunk -> LIVE only while its own renderer draws it from here
+                BlockEntityRenderer<BlockEntity, ?> renderer = Minecraft.getInstance().getBlockEntityRenderDispatcher().getRenderer(be);
+                return isLiveRendered(be, renderer, cameraPos);
             }
         }
 
@@ -82,6 +81,18 @@ public final class LiveHandoffTracker {
         }
 
         return false;
+    }
+
+    /**
+     * Whether the live block entity is drawn from the given camera position. This is the renderer's own
+     * {@code shouldRender}, the check {@code BlockEntityRenderDispatcher} applies before rendering it. The range is
+     * not the Entity Distance option, which block entities ignore.
+     */
+    static <E extends BlockEntity> boolean isLiveRendered(E blockEntity, @Nullable BlockEntityRenderer<E, ?> renderer, Vec3 cameraPos) {
+        if (renderer != null) {
+            return renderer.shouldRender(blockEntity, cameraPos);
+        }
+        return Vec3.atCenterOf(blockEntity.getBlockPos()).closerThan(cameraPos, DEFAULT_LIVE_BE_RENDER_DISTANCE);
     }
 
     public HandoffState getState(DecorationId id, ClientLevel level) {
