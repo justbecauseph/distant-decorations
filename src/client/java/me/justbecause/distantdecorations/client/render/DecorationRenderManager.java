@@ -9,7 +9,7 @@ import me.justbecause.distantdecorations.client.spatial.ClientDecorationWorld;
 import me.justbecause.distantdecorations.client.spatial.DecorationRenderCell;
 import me.justbecause.distantdecorations.client.spatial.ProjectionMetrics;
 import me.justbecause.distantdecorations.telemetry.TelemetryMetrics;
-import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelSubmitContext;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -60,7 +60,7 @@ public final class DecorationRenderManager {
         handoffTracker.clear();
     }
 
-    public void renderFrame(LevelRenderContext context) {
+    public void renderFrame(LevelSubmitContext context) {
         if (!me.justbecause.distantdecorations.config.DistantDecorationsConfig.isMasterEnabled()
                 || !me.justbecause.distantdecorations.config.DistantDecorationsConfig.isClientRenderingEnabled()) {
             return;

@@ -33,7 +33,7 @@ loom {
         integrationClient {
             client()
             name "Integration Client Benchmark"
-            runDir "run-integration-26.3"
+            runDir "run-integration-26.4"
 
             vmArgs(
                 "-XX:+UnlockDiagnosticVMOptions",

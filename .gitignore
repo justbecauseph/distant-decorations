@@ -15,5 +15,6 @@ libs/
 .DS_Store
 run-integration
 run-integration-26.3/
+run-integration-26.4/
 PLAN.md
 PROGRESS.md

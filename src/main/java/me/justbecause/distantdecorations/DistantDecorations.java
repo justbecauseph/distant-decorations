@@ -60,7 +60,11 @@ public class DistantDecorations implements ModInitializer {
                     })
                 )
                 .then(net.minecraft.commands.Commands.literal("toggle")
-                    .requires(net.minecraft.commands.Commands.hasPermission(net.minecraft.commands.Commands.LEVEL_GAMEMASTERS))
+                    .requires(net.minecraft.commands.Commands.hasPermission(
+                        new net.minecraft.server.permissions.PermissionCheck.Require(
+                            net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER
+                        )
+                    ))
                     .executes(ctx -> {
                         boolean next = !me.justbecause.distantdecorations.config.DistantDecorationsConfig.isMasterEnabled();
                         me.justbecause.distantdecorations.config.DistantDecorationsConfig.setMasterEnabled(next);
