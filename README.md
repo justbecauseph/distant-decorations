@@ -19,11 +19,11 @@ By decoupling visual representation from ticking block entities and using hierar
   - **4×4 Chunk Cells (64×64 blocks)**: Aggregate bounding box calculation for instantaneous coarse frustum culling.
   - **32×32 Chunk Regions (512×512 blocks)**: Monotonic revision tracking, dirty-region flushing (every 5s), and idle eviction (60s).
 - **Dynamic Level of Detail (LOD) & Far-Visual Scaling**:
-  - **Provider-Aware Projected-Size Culling**: Allows renderers to specify custom subpixel culling thresholds via `cullBelowProjectedPixelSize()` (defaults to global `0.10 px`, configurable down to `0.01 px`).
+  - **Provider-Aware Projected-Size Culling**: Allows renderers to specify custom subpixel culling thresholds via `cullBelowProjectedPixelSize()` (defaults to the global `distantdecorations.min_projected_pixel_size`, `0.10 px`; a renderer may return any lower value, including `0.0` to disable subpixel culling for its decorations).
   - **Far-LOD Footprint Support**: Core delivers precise projection metrics and non-culled submissions so provider renderers can scale subpixel distant quads around their center to maintain a rasterizable $\sim 1\text{ px}$ visual footprint (e.g. clamped up to $16\times$) without altering physical world AABBs.
 - **Flicker-Free Live Handoff**:
-  - Dynamic distance threshold ($64 \times \text{entityDistanceScaling}$ blocks) and a 200 ms chunk-load grace period ensuring seamless transitions between live block entity renderers and Distant Decorations.
-  - Real-time mutation capture (`MixinBlockEntity`) tracking block entity updates (`setChanged`) and removals in active chunks.
+  - Hands off to the live block entity exactly where its own renderer draws it (the renderer's `shouldRender` check, falling back to vanilla's 64-block default when the block entity has no renderer). The distant decoration keeps rendering until a matching block entity is present in the loaded chunk, so it does not drop out while the block entity syncs.
+  - Real-time mutation capture tracking block entity updates (`MixinBlockEntity` on `setChanged`) and block entity additions and removals in loaded chunks (`MixinLevelChunk`).
 - **OBE Coexistence**: Designed to cleanly coexist with **OptimisedBlockEntities (OBE)** by operating completely independently of ticking block entity lifecycles.
 - **Chunky Integration**: Safely intercepts asynchronous chunk generation from [Chunky](https://modrinth.com/mod/chunky) and marshals reconciliation back onto the server main thread to atomically commit newly generated block entities to the world index.
 - **GPU & Network Throttling**:
@@ -40,7 +40,7 @@ Distant Decorations is designed as a modular core framework. Content mods regist
 | Mod | Integration Architecture |
 | :--- | :--- |
 | **[Fast Paintings](https://github.com/justbecauseph/fast-paintings)** | Registers a painting provider and renderer leveraging vanilla atlas sprites with single-quad `FAR` LOD and far-LOD visual footprint scaling. |
-| **[Camerapture](https://github.com/justbecauseph/camerapture)** | Registers a picture frame provider and renderer that strictly requests $32\times32$ thumbnails from `ClientPictureStore` with far-LOD visual scaling. |
+| **[Camerapture](https://github.com/justbecauseph/camerapture)** | Registers a picture frame provider and renderer that strictly requests thumbnail-quality pictures (`PictureQuality.THUMBNAIL`) from `ClientPictureStore` with far-LOD visual scaling. |
 | **[Voxy](https://modrinth.com/mod/voxy)** | Uses `LevelRenderEvents.COLLECT_SUBMITS` and separate storage; integration on 26.4 awaits a compatible Voxy release and client testing. |
 
 ---
@@ -65,18 +65,19 @@ Distant Decorations provides runtime diagnostics commands and system property co
   - `/ddc stats`: Displays active configuration, synced region/decoration counts, and last-frame breakdown (`Visible/Rendered`, `Far-LOD Scaled`, `Suppressed (Live)`, `Culled (Distance)`, `Culled (Subpixel)`, `Culled (Frustum)`, and `Culled (Budget)`).
   - `/ddc toggle`: Toggles distant decoration rendering on or off at runtime.
 - **Server**:
-  - `/dd stats`: Displays indexed decoration counts, loaded dimensions, active client subscriptions, and dirty region tracking.
+  - `/dd stats`: Displays loaded region and indexed decoration counts, total adds/removals, snapshots/deltas sent, and metadata bandwidth sent.
   - `/dd toggle`: Master server toggle for decoration synchronization.
 
 ### Configuration Properties
 | JVM Property | Default | Description |
 | :--- | :--- | :--- |
 | `distantdecorations.subscription_radius_chunks` | `512` | Client subscription radius in chunks (decoupled from vanilla render distance). |
-| `distantdecorations.min_projected_pixel_size` | `0.10` | Global subpixel culling threshold in screen pixels (floored at `0.01`). |
+| `distantdecorations.min_projected_pixel_size` | `0.10` | Global subpixel culling threshold in screen pixels, used by renderers that do not override `cullBelowProjectedPixelSize()`. |
 | `distantdecorations.max_render_distance` | `radius * 16.0` | Absolute max rendering distance in blocks (defaults to `8192.0` at 512 chunks). |
-| `distantdecorations.disabled` | `false` | Master kill-switch to disable DD processing. |
-| `distantdecorations.provider.<namespace>.<path>.disabled` | `false` | Disables a specific decoration provider/renderer by identifier. |
-| `distantdecorations.provider.<namespace>.disabled` | `false` | Disables all decoration providers from a given namespace. |
+| `distantdecorations.disabled` | `false` | Master switch, the same flag `/dd toggle` flips: the server stops sending decoration records to clients and the client stops rendering. Server-side capture and indexing continue. |
+| `distantdecorations.client_rendering_disabled` | `false` | Starts the client with distant decoration rendering off (switch it at runtime with `/ddc toggle`). |
+| `distantdecorations.provider.<namespace>.<path>.disabled` | `false` | Server-side: stops sending decorations of the given type identifier to clients. The provider still captures and indexes them. |
+| `distantdecorations.provider.<namespace>.disabled` | `false` | Server-side: stops sending decorations of every type in the given namespace to clients. The providers still capture and index them. |
 
 ---
 
