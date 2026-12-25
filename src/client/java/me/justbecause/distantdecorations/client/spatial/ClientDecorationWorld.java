@@ -8,11 +8,17 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class ClientDecorationWorld {
+    private static final ClientDecorationRegion[] EMPTY_REGIONS = new ClientDecorationRegion[0];
+
     private final ResourceKey<Level> dimension;
+    private final Object regionLock = new Object();
     private final Map<Long, ClientDecorationRegion> regions = new ConcurrentHashMap<>();
     private final Map<Long, PendingSnapshot> pendingSnapshots = new ConcurrentHashMap<>();
+    private final AtomicInteger totalDecorationsCount = new AtomicInteger();
+    private volatile ClientDecorationRegion[] regionSnapshot = EMPTY_REGIONS;
 
     private record PendingDelta(long revision, List<DecorationRecord> additions, List<DecorationId> removals) {}
 
@@ -54,7 +60,49 @@ public final class ClientDecorationWorld {
     }
 
     public ClientDecorationRegion getOrCreateRegion(int regionX, int regionZ, long revision) {
-        return regions.computeIfAbsent(packRegionKey(regionX, regionZ), k -> new ClientDecorationRegion(regionX, regionZ, revision));
+        long key = packRegionKey(regionX, regionZ);
+        ClientDecorationRegion existing = regions.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (regionLock) {
+            existing = regions.get(key);
+            if (existing != null) {
+                return existing;
+            }
+            ClientDecorationRegion created = new ClientDecorationRegion(regionX, regionZ, revision);
+            int added = created.attachOwner(this);
+            regions.put(key, created);
+            if (added != 0) {
+                totalDecorationsCount.addAndGet(added);
+            }
+            regionSnapshot = regions.values().toArray(EMPTY_REGIONS);
+            return created;
+        }
+    }
+
+    void adjustTotalDecorationsCount(int delta) {
+        totalDecorationsCount.addAndGet(delta);
+    }
+
+    private void installRegion(long key, ClientDecorationRegion region) {
+        synchronized (regionLock) {
+            if (regions.get(key) == region) {
+                return;
+            }
+            int added = region.attachOwner(this);
+            if (added != 0) {
+                totalDecorationsCount.addAndGet(added);
+            }
+            ClientDecorationRegion previous = regions.put(key, region);
+            if (previous != null) {
+                int removed = previous.detachOwner(this);
+                if (removed != 0) {
+                    totalDecorationsCount.addAndGet(-removed);
+                }
+            }
+            regionSnapshot = regions.values().toArray(EMPTY_REGIONS);
+        }
     }
 
     public Collection<ClientDecorationRegion> getLoadedRegions() {
@@ -87,7 +135,7 @@ public final class ClientDecorationWorld {
                 }
             }
 
-            regions.put(key, region);
+            installRegion(key, region);
             return;
         }
 
@@ -125,7 +173,7 @@ public final class ClientDecorationWorld {
                 }
             }
 
-            regions.put(key, region);
+            installRegion(key, region);
             pendingSnapshots.remove(key);
         }
     }
@@ -166,25 +214,41 @@ public final class ClientDecorationWorld {
 
     public void unloadRegion(int regionX, int regionZ) {
         long key = packRegionKey(regionX, regionZ);
-        regions.remove(key);
-        pendingSnapshots.remove(key);
+        synchronized (regionLock) {
+            ClientDecorationRegion removed = regions.remove(key);
+            if (removed != null) {
+                int count = removed.detachOwner(this);
+                if (count != 0) {
+                    totalDecorationsCount.addAndGet(-count);
+                }
+                regionSnapshot = regions.values().toArray(EMPTY_REGIONS);
+            }
+            pendingSnapshots.remove(key);
+        }
     }
 
     public void clear() {
-        regions.clear();
-        pendingSnapshots.clear();
+        synchronized (regionLock) {
+            for (ClientDecorationRegion region : regions.values()) {
+                region.detachOwner(this);
+            }
+            regions.clear();
+            pendingSnapshots.clear();
+            totalDecorationsCount.set(0);
+            regionSnapshot = EMPTY_REGIONS;
+        }
     }
 
     public Collection<ClientDecorationRegion> getAllRegions() {
         return Collections.unmodifiableCollection(regions.values());
     }
 
+    public ClientDecorationRegion[] getRegionSnapshot() {
+        return regionSnapshot;
+    }
+
     public int getTotalDecorationsCount() {
-        int total = 0;
-        for (ClientDecorationRegion region : regions.values()) {
-            total += region.size();
-        }
-        return total;
+        return totalDecorationsCount.get();
     }
 }
 

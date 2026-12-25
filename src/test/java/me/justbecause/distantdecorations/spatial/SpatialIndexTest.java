@@ -299,5 +299,108 @@ public class SpatialIndexTest {
         assertEquals(cNearLarge, list.get(0));
         assertEquals(cFarSmall, list.get(1));
     }
+
+    @Test
+    public void testCachedTotalCountAndSnapshotsStayExactAcrossAllMutations() {
+        ResourceKey<Level> dim = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("minecraft", "overworld"));
+        ClientDecorationWorld world = new ClientDecorationWorld(dim);
+        Identifier type = Identifier.fromNamespaceAndPath("test", "banner");
+
+        assertEquals(0, world.getTotalDecorationsCount());
+        assertEquals(0, world.getRegionSnapshot().length);
+
+        DecorationId id1 = new DecorationId(type, dim, new BlockPos(10, 64, 10));
+        DecorationId id2 = new DecorationId(type, dim, new BlockPos(100, 64, 100));
+        DecorationId id3 = new DecorationId(type, dim, new BlockPos(200, 64, 200));
+        DecorationRecord r1 = new DecorationRecord(id1, new AABB(10, 64, 10, 11, 66, 11), 1L, new byte[]{1});
+        DecorationRecord r1Updated = new DecorationRecord(id1, new AABB(10, 64, 10, 11, 66, 11), 2L, new byte[]{2});
+        DecorationRecord r2 = new DecorationRecord(id2, new AABB(100, 64, 100, 101, 66, 101), 1L, new byte[]{3});
+        DecorationRecord r3 = new DecorationRecord(id3, new AABB(200, 64, 200, 201, 66, 201), 2L, new byte[]{4});
+
+        // Duplicate ID in snapshot must only count once
+        world.putSnapshot(0, 0, 1L, List.of(r1, r1, r2));
+        assertEquals(2, world.getTotalDecorationsCount());
+        assertEquals(1, world.getRegionSnapshot().length);
+        assertEquals(2, world.getRegion(0, 0).getNonEmptyCells().length);
+
+        // Delta updating an existing ID + adding a new ID + removing a non-existent ID
+        DecorationId missing = new DecorationId(type, dim, new BlockPos(400, 64, 400));
+        world.applyDelta(0, 0, 2L, List.of(r1Updated, r3), List.of(missing));
+        assertEquals(3, world.getTotalDecorationsCount());
+        assertEquals(3, world.getRegion(0, 0).getNonEmptyCells().length);
+        ClientDecoration[] updatedCellSnapshot = world.getRegion(0, 0).getCellForBlock(10, 10).getDecorationSnapshot();
+        assertEquals(1, updatedCellSnapshot.length);
+        assertEquals(2L, updatedCellSnapshot[0].revision());
+
+        // Replacing region with smaller snapshot adjusts total downward
+        world.putSnapshot(0, 0, 3L, List.of(r1Updated));
+        assertEquals(1, world.getTotalDecorationsCount());
+        assertEquals(1, world.getRegion(0, 0).getNonEmptyCells().length);
+        assertEquals(1, world.getRegion(0, 0).getNonEmptyCells()[0].getDecorationSnapshot().length);
+
+        // Direct mutation (addOrUpdate + putBulk) on region obtained via getOrCreateRegion updates world's cached total
+        ClientDecorationRegion secondRegion = world.getOrCreateRegion(1, 0, 1L);
+        DecorationId id4 = new DecorationId(type, dim, new BlockPos(520, 64, 10));
+        DecorationRecord r4 = new DecorationRecord(id4, new AABB(520, 64, 10, 521, 66, 11), 1L, new byte[]{5});
+        secondRegion.addOrUpdate(r4);
+        assertEquals(2, world.getTotalDecorationsCount());
+        assertEquals(2, world.getRegionSnapshot().length);
+
+        DecorationId id5 = new DecorationId(type, dim, new BlockPos(530, 64, 10));
+        DecorationRecord r5 = new DecorationRecord(id5, new AABB(530, 64, 10, 531, 66, 11), 1L, new byte[]{6});
+        secondRegion.putBulk(List.of(r4, r5));
+        assertEquals(3, world.getTotalDecorationsCount());
+
+        // Removing directly and clearing a region updates world's cached total
+        secondRegion.remove(id4);
+        assertEquals(2, world.getTotalDecorationsCount());
+        secondRegion.remove(id5);
+        assertEquals(1, world.getTotalDecorationsCount());
+        assertEquals(0, secondRegion.getNonEmptyCells().length);
+
+        secondRegion.addOrUpdate(r4);
+        assertEquals(2, world.getTotalDecorationsCount());
+        secondRegion.clear();
+        assertEquals(1, world.getTotalDecorationsCount());
+
+        // Multipart snapshot with buffered delta updates cached total atomically on completion
+        DecorationId mp1Id = new DecorationId(type, dim, new BlockPos(1030, 64, 10));
+        DecorationId mp2Id = new DecorationId(type, dim, new BlockPos(1040, 64, 10));
+        DecorationId mp3Id = new DecorationId(type, dim, new BlockPos(1050, 64, 10));
+        DecorationRecord mp1 = new DecorationRecord(mp1Id, new AABB(1030, 64, 10, 1031, 66, 11), 10L, new byte[]{7});
+        DecorationRecord mp2 = new DecorationRecord(mp2Id, new AABB(1040, 64, 10, 1041, 66, 11), 10L, new byte[]{8});
+        DecorationRecord mp3 = new DecorationRecord(mp3Id, new AABB(1050, 64, 10, 1051, 66, 11), 11L, new byte[]{9});
+        world.putSnapshotPart(2, 0, 10L, 0, 2, List.of(mp1));
+        assertEquals(1, world.getTotalDecorationsCount());
+        world.applyDelta(2, 0, 11L, List.of(mp3), List.of(mp1Id));
+        assertEquals(1, world.getTotalDecorationsCount());
+        world.putSnapshotPart(2, 0, 10L, 1, 2, List.of(mp2));
+        assertEquals(3, world.getTotalDecorationsCount());
+        assertEquals(3, world.getRegionSnapshot().length);
+
+        // Unloading regions and clearing world
+        world.unloadRegion(2, 0);
+        assertEquals(1, world.getTotalDecorationsCount());
+        world.unloadRegion(0, 0);
+        assertEquals(0, world.getTotalDecorationsCount());
+        assertEquals(1, world.getRegionSnapshot().length);
+
+        world.clear();
+        assertEquals(0, world.getTotalDecorationsCount());
+        assertEquals(0, world.getRegionSnapshot().length);
+    }
+
+    @Test
+    public void testPrecomputedDecorationGeometryMatchesProjectionMetrics() {
+        ResourceKey<Level> dim = ResourceKey.create(Registries.DIMENSION, Identifier.fromNamespaceAndPath("minecraft", "overworld"));
+        Identifier type = Identifier.fromNamespaceAndPath("test", "banner");
+        AABB bounds = new AABB(10.0, 64.0, 110.0, 12.0, 66.0, 110.5);
+        ClientDecoration deco = new ClientDecoration(new DecorationRecord(new DecorationId(type, dim, new BlockPos(10, 64, 110)), bounds, 1L, new byte[]{}));
+        ProjectionMetrics metrics = ProjectionMetrics.of(new Vec3(0.0, 64.0, 0.0), 1920, 1080, 70.0);
+
+        double distSq = metrics.getDistanceSq(deco.centerX(), deco.centerY(), deco.centerZ());
+        assertEquals(metrics.getDistanceSq(bounds), distSq, 1e-9);
+        assertEquals(metrics.calculateProjectedPixelSize(bounds), metrics.calculateProjectedPixelSize(distSq, deco.diameter()), 1e-9);
+    }
 }
 
