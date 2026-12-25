@@ -51,6 +51,20 @@ public record ProjectionMetrics(
         return (diameter / dist) * projectionFactor;
     }
 
+    public double calculateProjectedPixelSize(double distSq, double diameter) {
+        if (distSq < 1e-4) {
+            return Math.max(viewportWidth, viewportHeight);
+        }
+        return (diameter / Math.sqrt(distSq)) * projectionFactor;
+    }
+
+    public double getDistanceSq(double x, double y, double z) {
+        double dx = x - cameraPos.x;
+        double dy = y - cameraPos.y;
+        double dz = z - cameraPos.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
     public double getDistanceSq(Vec3 pos) {
         double dx = pos.x - cameraPos.x;
         double dy = pos.y - cameraPos.y;
@@ -59,9 +73,9 @@ public record ProjectionMetrics(
     }
 
     public double getDistanceSq(AABB bounds) {
-        double centerX = (bounds.minX + bounds.maxX) * 0.5;
-        double centerY = (bounds.minY + bounds.maxY) * 0.5;
-        double centerZ = (bounds.minZ + bounds.maxZ) * 0.5;
-        return getDistanceSq(new Vec3(centerX, centerY, centerZ));
+        double dx = (bounds.minX + bounds.maxX) * 0.5 - cameraPos.x;
+        double dy = (bounds.minY + bounds.maxY) * 0.5 - cameraPos.y;
+        double dz = (bounds.minZ + bounds.maxZ) * 0.5 - cameraPos.z;
+        return dx * dx + dy * dy + dz * dz;
     }
 }
