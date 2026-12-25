@@ -16,7 +16,9 @@ public final class DecorationRenderCell {
     private final int cellX;
     private final int cellZ;
     private final Map<DecorationId, ClientDecoration> decorations = new ConcurrentHashMap<>();
+    private static final ClientDecoration[] EMPTY_DECORATIONS = new ClientDecoration[0];
     private volatile AABB cellBounds;
+    private volatile ClientDecoration[] decorationSnapshot = EMPTY_DECORATIONS;
 
     public DecorationRenderCell(int cellX, int cellZ) {
         this.cellX = cellX;
@@ -40,6 +42,10 @@ public final class DecorationRenderCell {
         return Collections.unmodifiableCollection(decorations.values());
     }
 
+    public ClientDecoration[] getDecorationSnapshot() {
+        return decorationSnapshot;
+    }
+
     public boolean isEmpty() {
         return decorations.isEmpty();
     }
@@ -48,28 +54,29 @@ public final class DecorationRenderCell {
         return decorations.size();
     }
 
-    public void addWithoutBoundsRecalc(ClientDecoration decoration) {
+    public synchronized void addWithoutBoundsRecalc(ClientDecoration decoration) {
         decorations.put(decoration.id(), decoration);
     }
 
-    public void addOrUpdate(DecorationRecord record) {
+    public synchronized void addOrUpdate(DecorationRecord record) {
         decorations.put(record.id(), new ClientDecoration(record));
         recalculateBounds();
     }
 
-    public void addOrUpdate(ClientDecoration decoration) {
+    public synchronized void addOrUpdate(ClientDecoration decoration) {
         decorations.put(decoration.id(), decoration);
         recalculateBounds();
     }
 
-    public void remove(DecorationId id) {
+    public synchronized void remove(DecorationId id) {
         if (decorations.remove(id) != null) {
             recalculateBounds();
         }
     }
 
-    public void clear() {
+    public synchronized void clear() {
         decorations.clear();
+        this.decorationSnapshot = EMPTY_DECORATIONS;
         this.cellBounds = calculateDefaultBounds();
     }
 
@@ -81,8 +88,16 @@ public final class DecorationRenderCell {
         return new AABB(minX, -64.0, minZ, maxX, 320.0, maxZ);
     }
 
-    public void recalculateBounds() {
+    public synchronized void recalculateBounds() {
         if (decorations.isEmpty()) {
+            this.decorationSnapshot = EMPTY_DECORATIONS;
+            this.cellBounds = calculateDefaultBounds();
+            return;
+        }
+
+        ClientDecoration[] snapshot = decorations.values().toArray(EMPTY_DECORATIONS);
+        if (snapshot.length == 0) {
+            this.decorationSnapshot = EMPTY_DECORATIONS;
             this.cellBounds = calculateDefaultBounds();
             return;
         }
@@ -94,7 +109,7 @@ public final class DecorationRenderCell {
         double maxY = Double.NEGATIVE_INFINITY;
         double maxZ = Double.NEGATIVE_INFINITY;
 
-        for (ClientDecoration deco : decorations.values()) {
+        for (ClientDecoration deco : snapshot) {
             AABB b = deco.bounds();
             if (b.minX < minX) minX = b.minX;
             if (b.minY < minY) minY = b.minY;
@@ -105,6 +120,7 @@ public final class DecorationRenderCell {
         }
 
         this.cellBounds = new AABB(minX, minY, minZ, maxX, maxY, maxZ);
+        this.decorationSnapshot = snapshot;
     }
 }
 

@@ -16,12 +16,17 @@ public final class ClientDecorationRegion {
     public static final int CELLS_PER_REGION_AXIS = CHUNKS_PER_REGION_AXIS / DecorationRenderCell.CHUNKS_PER_CELL_AXIS; // 8 cells
     public static final int BLOCKS_PER_REGION_AXIS = CHUNKS_PER_REGION_AXIS * 16; // 512 blocks
 
+    private static final DecorationRenderCell[] EMPTY_CELLS = new DecorationRenderCell[0];
+
     private final int regionX;
     private final int regionZ;
     private final DecorationRenderCell[] cells = new DecorationRenderCell[CELLS_PER_REGION_AXIS * CELLS_PER_REGION_AXIS];
     private final Map<DecorationId, ClientDecoration> allDecorations = new ConcurrentHashMap<>();
     private volatile long revision;
     private volatile @Nullable AABB dynamicBounds = null;
+    private volatile DecorationRenderCell[] nonEmptyCells = EMPTY_CELLS;
+    private volatile int decorationCount = 0;
+    private volatile @Nullable ClientDecorationWorld owner = null;
 
     public ClientDecorationRegion(int regionX, int regionZ, long revision) {
         this.regionX = regionX;
@@ -60,11 +65,31 @@ public final class ClientDecorationRegion {
     }
 
     public int size() {
-        return allDecorations.size();
+        return decorationCount;
     }
 
     public boolean isEmpty() {
-        return allDecorations.isEmpty();
+        return decorationCount == 0;
+    }
+
+    synchronized int attachOwner(ClientDecorationWorld world) {
+        this.owner = world;
+        return decorationCount;
+    }
+
+    synchronized int detachOwner(ClientDecorationWorld world) {
+        if (this.owner != world) {
+            return 0;
+        }
+        this.owner = null;
+        return decorationCount;
+    }
+
+    private void notifyOwner(int delta) {
+        ClientDecorationWorld currentOwner = this.owner;
+        if (currentOwner != null && delta != 0) {
+            currentOwner.adjustTotalDecorationsCount(delta);
+        }
     }
 
     public Collection<ClientDecoration> getAllDecorations() {
@@ -83,6 +108,10 @@ public final class ClientDecorationRegion {
         return cells;
     }
 
+    public DecorationRenderCell[] getNonEmptyCells() {
+        return nonEmptyCells;
+    }
+
     public DecorationRenderCell getCellForBlock(int blockX, int blockZ) {
         int chunkX = blockX >> 4;
         int chunkZ = blockZ >> 4;
@@ -91,46 +120,70 @@ public final class ClientDecorationRegion {
         return cells[cellZ * CELLS_PER_REGION_AXIS + cellX];
     }
 
-    public void putBulk(List<DecorationRecord> records) {
-        java.util.Set<DecorationRenderCell> affectedCells = new java.util.HashSet<>();
+    public synchronized void putBulk(List<DecorationRecord> records) {
+        List<ClientDecoration> prepared = new ArrayList<>(records.size());
         for (DecorationRecord record : records) {
-            ClientDecoration deco = new ClientDecoration(record);
-            allDecorations.put(record.id(), deco);
-            DecorationRenderCell cell = getCellForBlock(record.id().anchor().getX(), record.id().anchor().getZ());
+            prepared.add(new ClientDecoration(record));
+        }
+        java.util.Set<DecorationRenderCell> affectedCells = new java.util.HashSet<>();
+        int added = 0;
+        for (ClientDecoration deco : prepared) {
+            DecorationId id = deco.id();
+            if (allDecorations.put(id, deco) == null) {
+                added++;
+            }
+            DecorationRenderCell cell = getCellForBlock(id.anchor().getX(), id.anchor().getZ());
             cell.addWithoutBoundsRecalc(deco);
             affectedCells.add(cell);
         }
         for (DecorationRenderCell cell : affectedCells) {
             cell.recalculateBounds();
         }
+        if (added != 0) {
+            decorationCount += added;
+            notifyOwner(added);
+        }
         recalculateBounds();
     }
 
-    public void addOrUpdate(DecorationRecord record) {
+    public synchronized void addOrUpdate(DecorationRecord record) {
         ClientDecoration deco = new ClientDecoration(record);
-        allDecorations.put(record.id(), deco);
+        boolean isNew = allDecorations.put(record.id(), deco) == null;
         getCellForBlock(record.id().anchor().getX(), record.id().anchor().getZ()).addOrUpdate(deco);
+        if (isNew) {
+            decorationCount++;
+            notifyOwner(1);
+        }
         recalculateBounds();
     }
 
-    public void remove(DecorationId id) {
+    public synchronized void remove(DecorationId id) {
         ClientDecoration existing = allDecorations.remove(id);
         if (existing != null) {
             getCellForBlock(id.anchor().getX(), id.anchor().getZ()).remove(id);
+            decorationCount--;
+            notifyOwner(-1);
             recalculateBounds();
         }
     }
 
-    public void clear() {
+    public synchronized void clear() {
+        int removed = decorationCount;
         allDecorations.clear();
         for (DecorationRenderCell cell : cells) {
             cell.clear();
         }
+        decorationCount = 0;
+        nonEmptyCells = EMPTY_CELLS;
         dynamicBounds = null;
+        if (removed != 0) {
+            notifyOwner(-removed);
+        }
     }
 
-    public void recalculateBounds() {
+    public synchronized void recalculateBounds() {
         if (allDecorations.isEmpty()) {
+            nonEmptyCells = EMPTY_CELLS;
             dynamicBounds = null;
             return;
         }
@@ -141,9 +194,11 @@ public final class ClientDecorationRegion {
         double maxX = Double.NEGATIVE_INFINITY;
         double maxY = Double.NEGATIVE_INFINITY;
         double maxZ = Double.NEGATIVE_INFINITY;
+        List<DecorationRenderCell> activeCells = new ArrayList<>();
 
         for (DecorationRenderCell cell : cells) {
             if (!cell.isEmpty()) {
+                activeCells.add(cell);
                 AABB cb = cell.getBounds();
                 if (cb.minX < minX) minX = cb.minX;
                 if (cb.minY < minY) minY = cb.minY;
@@ -154,6 +209,7 @@ public final class ClientDecorationRegion {
             }
         }
 
+        nonEmptyCells = activeCells.isEmpty() ? EMPTY_CELLS : activeCells.toArray(EMPTY_CELLS);
         if (Double.isInfinite(minX)) {
             dynamicBounds = null;
         } else {

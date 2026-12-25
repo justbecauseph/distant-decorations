@@ -29,9 +29,105 @@ public final class DecorationRenderManager {
     private final Map<ResourceKey<Level>, ClientDecorationWorld> clientWorlds = new ConcurrentHashMap<>();
     private final LiveHandoffTracker handoffTracker = new LiveHandoffTracker();
     private final RenderBudget budget = new RenderBudget();
-    private final List<RenderBudget.RenderCandidate> candidateList = new ArrayList<>(2048);
-    private final PriorityQueue<RenderBudget.RenderCandidate> topKHeap = new PriorityQueue<>(2048, RenderBudget.MIN_HEAP_COMPARATOR);
+    private final CandidateCollector candidateCollector = new CandidateCollector(2048);
     private final Set<DecorationClientRenderer<?>> activeRenderers = new HashSet<>();
+
+    static final class CandidateCollector {
+        private ClientDecoration[] decos;
+        private double[] pixelSizes;
+        private double[] distSqs;
+        private int count;
+        private boolean useHeap;
+        private final PriorityQueue<RenderBudget.RenderCandidate> topKHeap;
+
+        CandidateCollector(int initialCapacity) {
+            this.decos = new ClientDecoration[initialCapacity];
+            this.pixelSizes = new double[initialCapacity];
+            this.distSqs = new double[initialCapacity];
+            this.topKHeap = new PriorityQueue<>(initialCapacity, RenderBudget.MIN_HEAP_COMPARATOR);
+        }
+
+        void reset(int maxSubmissions) {
+            clearReferences();
+        }
+
+        private void ensureCapacity(int minCapacity, int maxSubmissions) {
+            if (minCapacity <= decos.length) {
+                return;
+            }
+            int grown = decos.length + (decos.length >> 1);
+            if (grown < minCapacity) {
+                grown = minCapacity;
+            }
+            int newCapacity = Math.min(maxSubmissions, grown);
+            decos = Arrays.copyOf(decos, newCapacity);
+            pixelSizes = Arrays.copyOf(pixelSizes, newCapacity);
+            distSqs = Arrays.copyOf(distSqs, newCapacity);
+        }
+
+        boolean offer(ClientDecoration deco, double projectedPixelSize, double distSq, int maxSubmissions, RenderBudget budget) {
+            if (!useHeap) {
+                if (count < maxSubmissions) {
+                    ensureCapacity(count + 1, maxSubmissions);
+                    decos[count] = deco;
+                    pixelSizes[count] = projectedPixelSize;
+                    distSqs[count] = distSq;
+                    count++;
+                    return false;
+                }
+                useHeap = true;
+                for (int i = 0; i < count; i++) {
+                    double score = budget.calculatePriority(pixelSizes[i], distSqs[i]);
+                    topKHeap.add(new RenderBudget.RenderCandidate(decos[i], pixelSizes[i], distSqs[i], score));
+                }
+                Arrays.fill(decos, 0, count, null);
+                count = 0;
+            }
+
+            double priority = budget.calculatePriority(projectedPixelSize, distSq);
+            RenderBudget.RenderCandidate lowest = topKHeap.peek();
+            if (lowest != null && priority > lowest.priorityScore()) {
+                topKHeap.poll();
+                topKHeap.add(new RenderBudget.RenderCandidate(deco, projectedPixelSize, distSq, priority));
+            }
+            return true;
+        }
+
+        boolean isEmpty() {
+            return useHeap ? topKHeap.isEmpty() : count == 0;
+        }
+
+        boolean usedHeap() {
+            return useHeap;
+        }
+
+        int size() {
+            return useHeap ? topKHeap.size() : count;
+        }
+
+        ClientDecoration[] decos() {
+            return decos;
+        }
+
+        double[] pixelSizes() {
+            return pixelSizes;
+        }
+
+        PriorityQueue<RenderBudget.RenderCandidate> heap() {
+            return topKHeap;
+        }
+
+        void clearReferences() {
+            if (count > 0) {
+                Arrays.fill(decos, 0, count, null);
+                count = 0;
+            }
+            if (useHeap) {
+                topKHeap.clear();
+                useHeap = false;
+            }
+        }
+    }
 
     private DecorationRenderManager() {}
 
@@ -94,135 +190,124 @@ public final class DecorationRenderManager {
         SubmitNodeCollector submitNodeCollector = context.submitNodeCollector();
         PoseStack poseStack = context.poseStack();
 
-        candidateList.clear();
-        topKHeap.clear();
-        activeRenderers.clear();
-
         double maxDistSq = budget.getMaxRenderDistance() * budget.getMaxRenderDistance();
         double minPixelSize = budget.getMinProjectedPixelSize();
         int maxSubmissions = budget.getMaxSubmissionsPerFrame();
-        boolean useHeap = false;
 
-        // 1. Region & Cell Frustum Culling
-        for (ClientDecorationRegion region : world.getAllRegions()) {
-            if (region.isEmpty()) {
-                continue;
-            }
+        candidateCollector.reset(maxSubmissions);
+        activeRenderers.clear();
 
-            AABB regionBounds = region.bounds();
-            if (regionBounds == null) {
-                continue;
-            }
-
-            if (frustum != null && !frustum.isVisible(regionBounds)) {
-                continue;
-            }
-
-            for (DecorationRenderCell cell : region.getCells()) {
-                if (cell.isEmpty()) {
-                    continue;
-                }
-                TelemetryMetrics.clientCellsChecked++;
-
-                if (frustum != null && !frustum.isVisible(cell.getBounds())) {
-                    TelemetryMetrics.clientCellsFrustumRejected++;
+        try {
+            // 1. Region & Cell Frustum Culling
+            for (ClientDecorationRegion region : world.getRegionSnapshot()) {
+                if (region.isEmpty()) {
                     continue;
                 }
 
-                // 2. Object Frustum Culling & Projected-Size Filtering
-                for (ClientDecoration deco : cell.getDecorations()) {
-                    if (!deco.isValid()) {
-                        continue;
-                    }
-                    TelemetryMetrics.clientObjectsChecked++;
+                AABB regionBounds = region.bounds();
+                if (regionBounds == null) {
+                    continue;
+                }
 
-                    AABB bounds = deco.bounds();
-                    double distSq = metrics.getDistanceSq(bounds);
-                    if (distSq > maxDistSq) {
-                        TelemetryMetrics.clientDistanceRejected++;
-                        continue;
-                    }
+                if (frustum != null && !frustum.isVisible(regionBounds)) {
+                    continue;
+                }
 
-                    if (frustum != null && !frustum.isVisible(bounds)) {
-                        TelemetryMetrics.clientObjectsFrustumRejected++;
-                        continue;
-                    }
+                for (DecorationRenderCell cell : region.getNonEmptyCells()) {
+                    TelemetryMetrics.clientCellsChecked++;
 
-                    DecorationClientRenderer<?> decoRenderer = deco.renderer();
-                    double effectiveMinPixelSize = (decoRenderer != null) ? decoRenderer.cullBelowProjectedPixelSize() : minPixelSize;
-
-                    double projectedPixelSize = metrics.calculateProjectedPixelSize(bounds);
-                    if (projectedPixelSize < effectiveMinPixelSize) {
-                        TelemetryMetrics.clientSubpixelRejected++;
+                    if (frustum != null && !frustum.isVisible(cell.getBounds())) {
+                        TelemetryMetrics.clientCellsFrustumRejected++;
                         continue;
                     }
 
-                    // 3. Live-BE Suppression Check
-                    if (handoffTracker.isSuppressed(deco.id(), level, cameraPos)) {
-                        TelemetryMetrics.clientLiveSuppressions++;
-                        continue;
-                    }
+                    // 2. Object Frustum Culling & Projected-Size Filtering
+                    for (ClientDecoration deco : cell.getDecorationSnapshot()) {
+                        if (!deco.isValid()) {
+                            continue;
+                        }
+                        TelemetryMetrics.clientObjectsChecked++;
 
-                    double priority = budget.calculatePriority(projectedPixelSize, distSq);
-                    RenderBudget.RenderCandidate candidate = new RenderBudget.RenderCandidate(deco, projectedPixelSize, distSq, priority);
+                        double distSq = metrics.getDistanceSq(deco.centerX(), deco.centerY(), deco.centerZ());
+                        if (distSq > maxDistSq) {
+                            TelemetryMetrics.clientDistanceRejected++;
+                            continue;
+                        }
 
-                    // 4. Bounded Top-K Selection
-                    if (!useHeap) {
-                        if (candidateList.size() < maxSubmissions) {
-                            candidateList.add(candidate);
-                        } else {
-                            useHeap = true;
-                            topKHeap.addAll(candidateList);
-                            candidateList.clear();
-                            if (priority > topKHeap.peek().priorityScore()) {
-                                topKHeap.poll();
-                                topKHeap.add(candidate);
-                            }
+                        if (frustum != null && !frustum.isVisible(deco.bounds())) {
+                            TelemetryMetrics.clientObjectsFrustumRejected++;
+                            continue;
+                        }
+
+                        DecorationClientRenderer<?> decoRenderer = deco.renderer();
+                        double effectiveMinPixelSize = (decoRenderer != null) ? decoRenderer.cullBelowProjectedPixelSize() : minPixelSize;
+
+                        double projectedPixelSize = metrics.calculateProjectedPixelSize(distSq, deco.diameter());
+                        if (projectedPixelSize < effectiveMinPixelSize) {
+                            TelemetryMetrics.clientSubpixelRejected++;
+                            continue;
+                        }
+
+                        // 3. Live-BE Suppression Check
+                        if (handoffTracker.isSuppressed(deco.id(), level, cameraPos)) {
+                            TelemetryMetrics.clientLiveSuppressions++;
+                            continue;
+                        }
+
+                        // 4. Bounded Top-K Selection (defers priority scoring until over budget; no per-frame sort)
+                        if (candidateCollector.offer(deco, projectedPixelSize, distSq, maxSubmissions, budget)) {
                             TelemetryMetrics.clientBudgetRejected++;
                         }
-                    } else {
-                        if (priority > topKHeap.peek().priorityScore()) {
-                            topKHeap.poll();
-                            topKHeap.add(candidate);
-                        }
-                        TelemetryMetrics.clientBudgetRejected++;
                     }
                 }
             }
-        }
 
-        if (useHeap) {
-            candidateList.addAll(topKHeap);
-            topKHeap.clear();
-        }
-
-        if (candidateList.isEmpty()) {
-            return;
-        }
-
-        candidateList.sort(RenderBudget.PRIORITY_COMPARATOR);
-
-        // 5. Notify renderers: beginFrame
-        for (DecorationClientRenderer<?> renderer : ClientDecorationRegistry.getRenderers()) {
-            renderer.beginFrame(camera, frustum, metrics);
-        }
-
-        // 6. Submit Render Calls (Zero payload deserialization!)
-        for (RenderBudget.RenderCandidate candidate : candidateList) {
-            ClientDecoration deco = candidate.decoration();
-            DecorationClientRenderer<Object> renderer = deco.renderer();
-            Object payload = deco.decodedPayload();
-            if (renderer != null && payload != null) {
-                activeRenderers.add(renderer);
-                renderer.render(deco.record(), payload, camera, poseStack, submitNodeCollector, metrics, candidate.projectedPixelSize());
-                TelemetryMetrics.clientRenderedDecorations++;
-                TelemetryMetrics.CLIENT_TOTAL_RENDERED.incrementAndGet();
+            if (candidateCollector.isEmpty()) {
+                return;
             }
-        }
 
-        // 7. Flush renderers
-        for (DecorationClientRenderer<?> renderer : activeRenderers) {
-            renderer.flush(camera, poseStack, submitNodeCollector);
+            // 5. Notify renderers: beginFrame
+            for (DecorationClientRenderer<?> renderer : ClientDecorationRegistry.getRendererSnapshot()) {
+                renderer.beginFrame(camera, frustum, metrics);
+            }
+
+            // 6. Submit Render Calls (Zero payload deserialization!)
+            if (!candidateCollector.usedHeap()) {
+                ClientDecoration[] decos = candidateCollector.decos();
+                double[] pixelSizes = candidateCollector.pixelSizes();
+                int count = candidateCollector.size();
+                for (int i = 0; i < count; i++) {
+                    ClientDecoration deco = decos[i];
+                    DecorationClientRenderer<Object> renderer = deco.renderer();
+                    Object payload = deco.decodedPayload();
+                    if (renderer != null && payload != null) {
+                        activeRenderers.add(renderer);
+                        renderer.render(deco.record(), payload, camera, poseStack, submitNodeCollector, metrics, pixelSizes[i]);
+                        TelemetryMetrics.clientRenderedDecorations++;
+                        TelemetryMetrics.CLIENT_TOTAL_RENDERED.incrementAndGet();
+                    }
+                }
+            } else {
+                for (RenderBudget.RenderCandidate candidate : candidateCollector.heap()) {
+                    ClientDecoration deco = candidate.decoration();
+                    DecorationClientRenderer<Object> renderer = deco.renderer();
+                    Object payload = deco.decodedPayload();
+                    if (renderer != null && payload != null) {
+                        activeRenderers.add(renderer);
+                        renderer.render(deco.record(), payload, camera, poseStack, submitNodeCollector, metrics, candidate.projectedPixelSize());
+                        TelemetryMetrics.clientRenderedDecorations++;
+                        TelemetryMetrics.CLIENT_TOTAL_RENDERED.incrementAndGet();
+                    }
+                }
+            }
+
+            // 7. Flush renderers
+            for (DecorationClientRenderer<?> renderer : activeRenderers) {
+                renderer.flush(camera, poseStack, submitNodeCollector);
+            }
+        } finally {
+            candidateCollector.clearReferences();
+            activeRenderers.clear();
         }
     }
 }
