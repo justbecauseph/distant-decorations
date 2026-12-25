@@ -1,7 +1,7 @@
 # Distant Decorations
 
 [![Modrinth](https://img.shields.io/modrinth/v/distant-decorations?label=Modrinth)](https://modrinth.com/mod/distant-decorations)
-[![Minecraft](https://img.shields.io/badge/Minecraft-26.2%20%7C%2026.3%20%7C%2026.4-brightgreen.svg)](#supported-versions)
+[![Minecraft](https://img.shields.io/badge/Minecraft-26.2%20%7C%2026.3%20%7C%2026.4%20%7C%2026.4.1-brightgreen.svg)](#supported-versions)
 [![License](https://img.shields.io/badge/License-MPL--2.0-blue.svg)](LICENSE.md)
 
 Distant Decorations is a Fabric library that lets other mods show block-entity decorations, such as paintings and picture frames, far past the vanilla render distance. By default a client sees decorations up to 512 chunks (8,192 blocks) away, and the server accepts requests for up to 1,024 chunks (16,384 blocks).
@@ -16,7 +16,8 @@ Each Minecraft version has its own branch and major version. The Distant Decorat
 
 | Minecraft | Distant Decorations | Branch | Fabric Loader | Fabric API | Java |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 26.4 | 3.x | `26.4` (`main`) | >= 0.20.1 | >= 0.169.2 | 25 |
+| 26.4.1 | 4.x | `26.4.1` (`main`) | >= 0.20.1 | >= 0.170.1 | 25 |
+| 26.4 | 3.x | `26.4` | >= 0.20.1 | >= 0.169.2 | 25 |
 | 26.3 | 2.x | `26.3` | >= 0.19.5 | >= 0.161.0 | 25 |
 | 26.2 | 1.x | `26.2` | >= 0.19.3 | any | 25 |
 
@@ -75,7 +76,7 @@ repositories {
 }
 
 dependencies {
-    compileOnly "maven.modrinth:distant-decorations:3.0.2" // Minecraft 26.4
+    compileOnly "maven.modrinth:distant-decorations:4.0.0" // Minecraft 26.4.1
 }
 ```
 
@@ -190,7 +191,7 @@ Check out the branch for the Minecraft version you want, then build:
 ```bash
 git clone https://github.com/justbecauseph/distant-decorations.git
 cd distant-decorations
-git checkout 26.4   # or 26.3, 26.2
+git checkout 26.4.1   # or 26.4, 26.3, 26.2
 ./gradlew build
 ```
 
@@ -202,7 +203,7 @@ Other tasks:
 # Timing benchmarks, which the normal test run skips
 ./gradlew benchmark
 
-# Server GameTests, including Chunky 1.5.3's async chunk callback (26.3 and 26.4 branches)
+# Server GameTests, including Chunky's async chunk callback (26.3, 26.4, and 26.4.1 branches)
 ./gradlew runGameTest -PenableChunkyGameTest=true
 
 # Client with Sodium and Spark loaded, for profiling (the 26.2 branch also loads Voxy)
