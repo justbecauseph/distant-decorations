@@ -34,6 +34,7 @@ public final class ServerNetworkManager {
     public static final int DEFAULT_MAX_BYTES_PER_TICK = 131072; // 128 KiB per tick per player
     public static final int MAX_REGIONS_MATERIALIZED_PER_TICK = 2; // Progressive construction budget (regions)
     public static final int MAX_RECORDS_MATERIALIZED_PER_TICK = 2000; // Progressive construction budget (records)
+    public static final int MAX_IN_FLIGHT_LOADS_PER_PLAYER = 4; // Bounded concurrent async disk reads per player
     public static final int MAX_REGION_JOB_RETRIES = 3;
     public static final long FAILED_JOB_RETRY_BACKOFF_MS = 3000L;
 
@@ -52,6 +53,7 @@ public final class ServerNetworkManager {
         final Set<Long> syncedRegions = ConcurrentHashMap.newKeySet();
 
         final List<Long> pendingRegionJobs = Collections.synchronizedList(new ArrayList<>());
+        final Set<Long> loadingRegions = Collections.synchronizedSet(new LinkedHashSet<>());
         final Queue<S2CRegionSnapshot> pendingPackets = new ConcurrentLinkedQueue<>();
         final Map<Long, List<S2CRegionDelta>> bufferedDeltas = new ConcurrentHashMap<>();
         final Map<Long, Integer> failedJobRetries = new ConcurrentHashMap<>();
@@ -227,6 +229,7 @@ public final class ServerNetworkManager {
                     removedRegions.add(key);
                     sub.syncedRegions.remove(key);
                     sub.streamingRegions.remove(key);
+                    sub.loadingRegions.remove(key);
                     sub.bufferedDeltas.remove(key);
                     sub.failedJobRetries.remove(key);
                     sub.retryAfterTimestamp.remove(key);
@@ -276,6 +279,7 @@ public final class ServerNetworkManager {
         sub.dimension = dimension;
         sub.desiredRegions.clear();
         sub.streamingRegions.clear();
+        sub.loadingRegions.clear();
         sub.syncedRegions.clear();
         sub.bufferedDeltas.clear();
         sub.failedJobRetries.clear();
@@ -335,11 +339,59 @@ public final class ServerNetworkManager {
                 continue;
             }
 
-            // A. Progressive snapshot construction (bounded CPU/disk/record budget)
+            // A. Progressive snapshot construction (bounded CPU/record budget, non-blocking disk I/O)
             int materializedRegions = 0;
             int materializedRecords = 0;
             long now = System.currentTimeMillis();
-            while (materializedRegions < MAX_REGIONS_MATERIALIZED_PER_TICK && materializedRecords < MAX_RECORDS_MATERIALIZED_PER_TICK && !sub.pendingRegionJobs.isEmpty() && sub.pendingPackets.size() < 16) {
+
+            // A1. Check regions already loading asynchronously; materialize any that finished
+            List<Long> loadingSnapshot;
+            synchronized (sub.loadingRegions) {
+                loadingSnapshot = sub.loadingRegions.isEmpty() ? Collections.emptyList() : new ArrayList<>(sub.loadingRegions);
+            }
+            for (Long loadingKey : loadingSnapshot) {
+                if (materializedRegions >= MAX_REGIONS_MATERIALIZED_PER_TICK
+                        || materializedRecords >= MAX_RECORDS_MATERIALIZED_PER_TICK
+                        || sub.pendingPackets.size() >= 16) {
+                    break;
+                }
+                if (!sub.desiredRegions.contains(loadingKey) || sub.syncedRegions.contains(loadingKey)) {
+                    sub.loadingRegions.remove(loadingKey);
+                    continue;
+                }
+
+                int rx = (int) (loadingKey >> 32);
+                int rz = (int) (long) loadingKey;
+                ServerDecorationWorldIndex.RegionAccessResult access = index.tryGetOrStartRegionLoad(rx, rz);
+                switch (access.status()) {
+                    case LOADING -> {
+                        // Still loading on background I/O executor; never block Server thread.
+                    }
+                    case READY -> {
+                        sub.loadingRegions.remove(loadingKey);
+                        materializedRecords += materializeRegionSnapshot(sub, rx, rz, loadingKey, access.region());
+                        materializedRegions++;
+                    }
+                    case FAILED -> {
+                        sub.loadingRegions.remove(loadingKey);
+                        materializedRegions++; // Consumes work budget!
+                        handleFailedRegionJob(sub, rx, rz, loadingKey, now, access.error());
+                    }
+                }
+            }
+
+            // A2. Process pending jobs: resident/known-missing regions materialize immediately,
+            // cold regions kick off deduplicated async loads up to MAX_IN_FLIGHT_LOADS_PER_PLAYER.
+            int asyncLoadsStarted = 0;
+            while (materializedRegions < MAX_REGIONS_MATERIALIZED_PER_TICK
+                    && materializedRecords < MAX_RECORDS_MATERIALIZED_PER_TICK
+                    && !sub.pendingRegionJobs.isEmpty()
+                    && sub.pendingPackets.size() < 16) {
+                if (sub.loadingRegions.size() >= MAX_IN_FLIGHT_LOADS_PER_PLAYER
+                        || asyncLoadsStarted >= MAX_IN_FLIGHT_LOADS_PER_PLAYER) {
+                    break;
+                }
+
                 Long nextKey;
                 synchronized (sub.pendingRegionJobs) {
                     if (sub.pendingRegionJobs.isEmpty()) {
@@ -360,56 +412,34 @@ public final class ServerNetworkManager {
                     nextKey = sub.pendingRegionJobs.remove(readyIndex);
                 }
 
-                if (!sub.desiredRegions.contains(nextKey) || sub.syncedRegions.contains(nextKey)) {
+                if (!sub.desiredRegions.contains(nextKey)
+                        || sub.syncedRegions.contains(nextKey)
+                        || sub.loadingRegions.contains(nextKey)) {
                     continue;
                 }
 
                 int rx = (int) (nextKey >> 32);
                 int rz = (int) (long) nextKey;
 
-                ServerDecorationRegion region;
-                try {
-                    region = index.getOrCreateRegion(rx, rz);
-                } catch (RuntimeException e) {
-                    materializedRegions++; // Consumes work budget!
-                    int retries = sub.failedJobRetries.merge(nextKey, 1, Integer::sum);
-                    String playerName = sub.player != null ? sub.player.getName().getString() : "test-player";
-                    if (retries <= MAX_REGION_JOB_RETRIES) {
-                        sub.retryAfterTimestamp.put(nextKey, now + FAILED_JOB_RETRY_BACKOFF_MS);
-                        synchronized (sub.pendingRegionJobs) {
-                            sub.pendingRegionJobs.add(nextKey);
+                ServerDecorationWorldIndex.RegionAccessResult access = index.tryGetOrStartRegionLoad(rx, rz);
+                switch (access.status()) {
+                    case READY -> {
+                        materializedRecords += materializeRegionSnapshot(sub, rx, rz, nextKey, access.region());
+                        materializedRegions++;
+                    }
+                    case LOADING -> {
+                        synchronized (sub.loadingRegions) {
+                            if (sub.desiredRegions.contains(nextKey) && !sub.syncedRegions.contains(nextKey)) {
+                                sub.loadingRegions.add(nextKey);
+                            }
                         }
-                        DistantDecorations.LOGGER.warn("Region [{}, {}] snapshot deferred for player {} (attempt {}/{}): {}",
-                            rx, rz, playerName, retries, MAX_REGION_JOB_RETRIES, e.getMessage());
-                    } else {
-                        DistantDecorations.LOGGER.error("Region [{}, {}] snapshot abandoned for player {} after {} failed attempts: {}",
-                            rx, rz, playerName, retries, e.getMessage());
+                        asyncLoadsStarted++;
                     }
-                    continue;
-                }
-
-                sub.streamingRegions.add(nextKey);
-                sub.failedJobRetries.remove(nextKey);
-                sub.retryAfterTimestamp.remove(nextKey);
-
-                Collection<DecorationRecord> allRecords = region.getAllRecords();
-                List<DecorationRecord> filteredRecords = new ArrayList<>();
-                for (DecorationRecord rec : allRecords) {
-                    if (rec.payload() != null && rec.payload().length > DecorationRecord.MAX_PAYLOAD_BYTES) {
-                        continue; // skip oversized provider payloads
-                    }
-                    if (!me.justbecause.distantdecorations.config.DistantDecorationsConfig.isProviderEnabled(rec.id().type())) {
-                        continue;
-                    }
-                    if (sub.supportedTypes == null || sub.supportedTypes.contains(rec.id().type())) {
-                        filteredRecords.add(rec);
+                    case FAILED -> {
+                        materializedRegions++; // Consumes work budget!
+                        handleFailedRegionJob(sub, rx, rz, nextKey, now, access.error());
                     }
                 }
-
-                List<S2CRegionSnapshot> parts = chunkSnapshot(rx, rz, region.revision(), filteredRecords);
-                sub.pendingPackets.addAll(parts);
-                materializedRegions++;
-                materializedRecords += filteredRecords.size();
             }
 
             // B. Byte-budgeted packet transmission
@@ -457,6 +487,47 @@ public final class ServerNetworkManager {
         }
     }
 
+    private int materializeRegionSnapshot(PlayerSubscription sub, int rx, int rz, long regionKey, ServerDecorationRegion region) {
+        sub.streamingRegions.add(regionKey);
+        sub.failedJobRetries.remove(regionKey);
+        sub.retryAfterTimestamp.remove(regionKey);
+
+        Collection<DecorationRecord> allRecords = region.getAllRecords();
+        List<DecorationRecord> filteredRecords = new ArrayList<>();
+        for (DecorationRecord rec : allRecords) {
+            if (rec.payload() != null && rec.payload().length > DecorationRecord.MAX_PAYLOAD_BYTES) {
+                continue; // skip oversized provider payloads
+            }
+            if (!me.justbecause.distantdecorations.config.DistantDecorationsConfig.isProviderEnabled(rec.id().type())) {
+                continue;
+            }
+            if (sub.supportedTypes == null || sub.supportedTypes.contains(rec.id().type())) {
+                filteredRecords.add(rec);
+            }
+        }
+
+        List<S2CRegionSnapshot> parts = chunkSnapshot(rx, rz, region.revision(), filteredRecords);
+        sub.pendingPackets.addAll(parts);
+        return filteredRecords.size();
+    }
+
+    private void handleFailedRegionJob(PlayerSubscription sub, int rx, int rz, long regionKey, long now, @org.jetbrains.annotations.Nullable Throwable error) {
+        int retries = sub.failedJobRetries.merge(regionKey, 1, Integer::sum);
+        String playerName = sub.player != null ? sub.player.getName().getString() : "test-player";
+        String message = error != null ? error.getMessage() : "unknown storage error";
+        if (retries <= MAX_REGION_JOB_RETRIES) {
+            sub.retryAfterTimestamp.put(regionKey, now + FAILED_JOB_RETRY_BACKOFF_MS);
+            synchronized (sub.pendingRegionJobs) {
+                sub.pendingRegionJobs.add(regionKey);
+            }
+            DistantDecorations.LOGGER.warn("Region [{}, {}] snapshot deferred for player {} (attempt {}/{}): {}",
+                rx, rz, playerName, retries, MAX_REGION_JOB_RETRIES, message);
+        } else {
+            DistantDecorations.LOGGER.error("Region [{}, {}] snapshot abandoned for player {} after {} failed attempts: {}",
+                rx, rz, playerName, retries, message);
+        }
+    }
+
     private List<S2CRegionSnapshot> chunkSnapshot(int rx, int rz, long revision, List<DecorationRecord> records) {
         if (records.isEmpty()) {
             return List.of(new S2CRegionSnapshot(rx, rz, revision, 0, 1, Collections.emptyList()));
@@ -500,7 +571,8 @@ public final class ServerNetworkManager {
         long regionKey = ServerDecorationWorldIndex.packRegionKey(regionX, regionZ);
 
         for (PlayerSubscription sub : subscriptions.values()) {
-            if (!sub.player.level().dimension().equals(dim)
+            if (sub.player == null
+                    || !sub.player.level().dimension().equals(dim)
                     || !sub.dimension.equals(dim)
                     || !sub.helloAccepted
                     || !sub.desiredRegions.contains(regionKey)) {
@@ -587,8 +659,14 @@ public final class ServerNetworkManager {
     public void unsubscribeRegionForTesting(UUID playerId, long regionKey) {
         PlayerSubscription sub = subscriptions.get(playerId);
         if (sub != null && sub.desiredRegions.remove(regionKey) && sub.helloAccepted) {
+            sub.loadingRegions.remove(regionKey);
             decrementActiveRegion(sub.dimension, regionKey);
         }
+    }
+
+    public boolean isRegionLoadingForTesting(UUID playerId, long regionKey) {
+        PlayerSubscription sub = subscriptions.get(playerId);
+        return sub != null && sub.loadingRegions.contains(regionKey);
     }
 
     public boolean isRegionSyncedForTesting(UUID playerId, long regionKey) {

@@ -26,7 +26,7 @@ public abstract class MixinBlockEntity {
     private void dd$onSetChanged(CallbackInfo ci) {
         if (this.level instanceof ServerLevel serverLevel) {
             BlockEntity self = (BlockEntity) (Object) this;
-            ServerDecorationManager.getInstance().publish(serverLevel, this.worldPosition, self);
+            ServerDecorationManager.getInstance().publishAsync(serverLevel, this.worldPosition, self);
         }
     }
 
