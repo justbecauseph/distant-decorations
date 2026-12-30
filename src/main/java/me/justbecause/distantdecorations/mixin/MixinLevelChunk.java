@@ -23,14 +23,14 @@ public abstract class MixinLevelChunk {
     @Inject(method = "addAndRegisterBlockEntity", at = @At("RETURN"))
     private void dd$onAddAndRegisterBlockEntity(BlockEntity blockEntity, CallbackInfo ci) {
         if (this.level instanceof ServerLevel serverLevel && blockEntity != null) {
-            ServerDecorationManager.getInstance().publish(serverLevel, blockEntity.getBlockPos(), blockEntity);
+            ServerDecorationManager.getInstance().publishAsync(serverLevel, blockEntity.getBlockPos(), blockEntity);
         }
     }
 
     @Inject(method = "setBlockEntity", at = @At("RETURN"))
     private void dd$onSetBlockEntity(BlockEntity blockEntity, CallbackInfo ci) {
         if (this.level instanceof ServerLevel serverLevel && blockEntity != null) {
-            ServerDecorationManager.getInstance().publish(serverLevel, blockEntity.getBlockPos(), blockEntity);
+            ServerDecorationManager.getInstance().publishAsync(serverLevel, blockEntity.getBlockPos(), blockEntity);
         }
     }
 

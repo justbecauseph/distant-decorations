@@ -226,6 +226,12 @@ public final class ServerDecorationManager {
         return index != null ? index.publish(pos, be) : null;
     }
 
+    @Nullable
+    public DecorationRecord publishAsync(ServerLevel level, BlockPos pos, BlockEntity be) {
+        ServerDecorationWorldIndex index = getIndex(level);
+        return index != null ? index.publishAsync(pos, be) : null;
+    }
+
     public boolean remove(ServerLevel level, BlockPos pos) {
         ServerDecorationWorldIndex index = getIndex(level);
         return index != null && index.remove(pos);
