@@ -198,10 +198,13 @@ public class DistantDecorationsIntegrationGameTest {
             helper.assertTrue(current.level() == level, "Mock player respawned outside the test level");
 
             BlockPos origin = helper.absolutePos(BlockPos.ZERO);
-            long regionKey = ServerDecorationWorldIndex.packRegionKey(
-                ServerDecorationWorldIndex.chunkToRegionCoord(origin.getX() >> 4),
-                ServerDecorationWorldIndex.chunkToRegionCoord(origin.getZ() >> 4)
-            );
+            int regionX = ServerDecorationWorldIndex.chunkToRegionCoord(origin.getX() >> 4);
+            int regionZ = ServerDecorationWorldIndex.chunkToRegionCoord(origin.getZ() >> 4);
+            long regionKey = ServerDecorationWorldIndex.packRegionKey(regionX, regionZ);
+            ServerDecorationWorldIndex index = ServerDecorationManager.getInstance().getIndex(level);
+            helper.assertTrue(index != null, "DistantDecorations server index is null");
+            // Ensure the region is resident so the single-tick respawn streaming check is deterministic.
+            index.getOrCreateRegion(regionX, regionZ);
             network.enqueuePendingJobForTesting(playerId, regionKey);
 
             // One network tick materializes and streams the queued region snapshot.
