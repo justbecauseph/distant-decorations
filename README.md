@@ -76,7 +76,7 @@ repositories {
 }
 
 dependencies {
-    compileOnly "maven.modrinth:distant-decorations:4.0.0" // Minecraft 26.4.1
+    compileOnly "maven.modrinth:distant-decorations:4.0.1" // Minecraft 26.4.1
 }
 ```
 
